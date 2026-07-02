@@ -16,6 +16,44 @@ namespace ma::model {
 
 constexpr char TAG[] = "ma::model::yolo26";
 
+// VIRTUALFENCE LOCAL PATCH: match box/cls tensors to scales by shape instead
+// of assuming an interleaved or grouped output order — some converters (e.g.
+// tpu-mlir for CVI, where output order follows the --output_names argument)
+// do not emit outputs in either canonical order. Requires each scale grid
+// (w>>3, w>>4, w>>5) to have exactly one [1,4,g,g] box tensor and one
+// [1,nc,g,g] cls tensor with a consistent nc > 4 across scales.
+static bool matchOutputsByShape(Engine* engine, int input_w, int8_t box_idx[3], int8_t cls_idx[3], int32_t* num_class) {
+    int nc = -1;
+    for (int s = 0; s < 3; ++s) {
+        int grid   = input_w >> (s + 3);
+        box_idx[s] = -1;
+        cls_idx[s] = -1;
+        for (int8_t i = 0; i < 6; ++i) {
+            auto shape = engine->getOutputShape(i);
+            if (shape.size != 4 || shape.dims[0] != 1 || shape.dims[2] != grid || shape.dims[3] != grid)
+                continue;
+            if (shape.dims[1] == 4) {
+                if (box_idx[s] >= 0)
+                    return false;
+                box_idx[s] = i;
+            } else if (shape.dims[1] > 4) {
+                if (cls_idx[s] >= 0)
+                    return false;
+                if (nc < 0)
+                    nc = shape.dims[1];
+                else if (nc != shape.dims[1])
+                    return false;
+                cls_idx[s] = i;
+            }
+        }
+        if (box_idx[s] < 0 || cls_idx[s] < 0)
+            return false;
+    }
+    if (num_class != nullptr)
+        *num_class = nc;
+    return true;
+}
+
 Yolo26::Yolo26(Engine* p_engine_) : Detector(p_engine_, "Yolo26", MA_MODEL_TYPE_YOLO26) {
     MA_ASSERT(p_engine_ != nullptr);
 
@@ -43,18 +81,9 @@ Yolo26::Yolo26(Engine* p_engine_) : Detector(p_engine_, "Yolo26", MA_MODEL_TYPE_
 
     num_record_ = (s * s + m * m + l * l);
 
-    // Differentiate between Interleaved (Box, Cls, Box, Cls...) and Grouped (Box, Box, Box, Cls, Cls, Cls) layouts
-    if (outputs_[1].shape.dims[1] == 4) {
-        // Grouped Layout
-        box_idx_[0] = 0; box_idx_[1] = 1; box_idx_[2] = 2;
-        cls_idx_[0] = 3; cls_idx_[1] = 4; cls_idx_[2] = 5;
-        num_class_  = outputs_[3].shape.dims[1];
-    } else {
-        // Interleaved Layout
-        box_idx_[0] = 0; box_idx_[1] = 2; box_idx_[2] = 4;
-        cls_idx_[0] = 1; cls_idx_[1] = 3; cls_idx_[2] = 5;
-        num_class_  = outputs_[1].shape.dims[1];
-    }
+    // VIRTUALFENCE LOCAL PATCH: shape-based matching handles interleaved,
+    // grouped, and converter-scrambled output orders uniformly.
+    matchOutputsByShape(p_engine_, w, box_idx_, cls_idx_, &num_class_);
 }
 
 
@@ -125,51 +154,11 @@ bool Yolo26::isValid(Engine* engine) {
     if (n != 1 || h < 32 || h % 32 != 0 || (c != 3 && c != 1))
         return false;
 
-    // Check layouts
-    bool is_interleaved = true;
-    bool is_grouped = true;
-
-    // Validate Interleaved
-    for (size_t i = 0; i < 6; i += 2) {
-        auto box_shape = engine->getOutputShape(i);
-        auto cls_shape = engine->getOutputShape(i + 1);
-        int expected_grid = w >> ((i / 2) + 3); 
-        
-        if (box_shape.size != 4 || 
-            box_shape.dims[1] != 4 ||
-            box_shape.dims[2] != expected_grid || 
-            box_shape.dims[3] != expected_grid) {
-            is_interleaved = false;
-        }
-        if (cls_shape.size != 4 || 
-            cls_shape.dims[2] != expected_grid || 
-            cls_shape.dims[3] != expected_grid) {
-            is_interleaved = false;
-        }
-    }
-
-    if (is_interleaved) return true;
-
-    // Validate Grouped
-    for (size_t i = 0; i < 3; ++i) {
-        auto box_shape = engine->getOutputShape(i);
-        auto cls_shape = engine->getOutputShape(i + 3);
-        int expected_grid = w >> (i + 3); 
-
-        if (box_shape.size != 4 || 
-            box_shape.dims[1] != 4 ||
-            box_shape.dims[2] != expected_grid || 
-            box_shape.dims[3] != expected_grid) {
-            is_grouped = false;
-        }
-        if (cls_shape.size != 4 || 
-            cls_shape.dims[2] != expected_grid || 
-            cls_shape.dims[3] != expected_grid) {
-            is_grouped = false;
-        }
-    }
-
-    return is_grouped;
+    // VIRTUALFENCE LOCAL PATCH: order-agnostic layout check (covers the
+    // interleaved and grouped layouts previously special-cased here, plus
+    // converter-scrambled orders).
+    int8_t box_idx[3], cls_idx[3];
+    return matchOutputsByShape(engine, w, box_idx, cls_idx, nullptr);
 }
 
 ma_err_t Yolo26::postProcessI8() {
